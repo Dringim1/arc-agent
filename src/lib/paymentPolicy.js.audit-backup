@@ -1,0 +1,55 @@
+export function evaluatePaymentPolicy(request) {
+  const text = request.trim();
+
+  if (!text) {
+    return {
+      amount: null,
+      status: "INVALID REQUEST",
+      message: "A payment request is required.",
+    };
+  }
+
+  const amountMatch = text.match(
+    /(\d+(?:\.\d+)?)\s*USDC\b/i
+  );
+
+  if (!amountMatch) {
+    return {
+      amount: null,
+      status: "REVIEW REQUIRED",
+      message: "A valid USDC amount could not be detected.",
+    };
+  }
+
+  const amount = Number(amountMatch[1]);
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return {
+      amount,
+      status: "INVALID REQUEST",
+      message: "The payment amount must be greater than zero.",
+    };
+  }
+
+  if (amount <= 10) {
+    return {
+      amount,
+      status: "WITHIN POLICY",
+      message: "The requested amount is within the demo spending limit.",
+    };
+  }
+
+  if (amount > 50) {
+    return {
+      amount,
+      status: "POLICY BLOCKED",
+      message: "The requested amount exceeds the demo spending limit.",
+    };
+  }
+
+  return {
+    amount,
+    status: "REVIEW REQUIRED",
+    message: "The requested amount requires additional human review.",
+  };
+}

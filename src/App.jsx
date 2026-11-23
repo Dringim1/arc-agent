@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ethers } from "ethers";
+import { evaluatePaymentPolicy } from "./lib/paymentPolicy.js";
 import "./App.css";
-
+import Cis8Registration from "./Cis8Registration.jsx";
+import Cis8Verification from "./Cis8Verification.jsx";
 const ARC_CHAIN_ID = 5042;
 
 const USDC_ADDRESS =
@@ -12,6 +14,66 @@ const USDC_ABI = [
   "function decimals() view returns (uint8)",
   "function transfer(address to, uint256 amount) returns (bool)",
 ];
+async function checkArcTransferFunds(
+  provider,
+  signer,
+  sender,
+  recipient,
+  amountInUnits
+) {
+  const usdcContract = new ethers.Contract(
+    USDC_ADDRESS,
+    USDC_ABI,
+    signer
+  );
+
+  const [nativeBalance, estimatedGas, feeData] =
+    await Promise.all([
+      provider.getBalance(sender),
+      usdcContract.transfer.estimateGas(
+        recipient,
+        amountInUnits
+      ),
+      provider.getFeeData(),
+    ]);
+
+  const maxFeePerGas =
+    feeData.maxFeePerGas ?? feeData.gasPrice;
+
+  if (!maxFeePerGas) {
+    throw new Error(
+      "Unable to retrieve Arc gas fee information."
+    );
+  }
+
+  // Add a 20% gas-limit safety margin.
+  const gasLimit = (estimatedGas * 120n + 99n) / 100n;
+
+  const estimatedFee = gasLimit * maxFeePerGas;
+
+  // Convert the ERC-20 amount from 6 to 18 decimals.
+  const paymentInNativeUnits =
+    amountInUnits * 10n ** 12n;
+
+  const requiredBalance =
+    paymentInNativeUnits + estimatedFee;
+
+  if (nativeBalance < requiredBalance) {
+    return {
+      sufficient: false,
+      balance: ethers.formatEther(nativeBalance),
+      payment: ethers.formatEther(paymentInNativeUnits),
+      estimatedFee: ethers.formatEther(estimatedFee),
+    };
+  }
+
+  return {
+    sufficient: true,
+    balance: ethers.formatEther(nativeBalance),
+    payment: ethers.formatEther(paymentInNativeUnits),
+    estimatedFee: ethers.formatEther(estimatedFee),
+  };
+}
 
 const TEST_RECIPIENT =
   "0x4B3c34eE59bC67843b2A22e62F75C60CdAC56e9b";
@@ -24,7 +86,7 @@ const ARCSCAN_TX_URL =
 
 function App() {
   const [request, setRequest] = useState("");
-  const [recipient, setRecipient] = useState(TEST_RECIPIENT);
+  const [recipient, setRecipient] = useState("");
   const [wallet, setWallet] = useState(null);
   const [network, setNetwork] = useState("");
   const [usdcBalance, setUsdcBalance] = useState(null);
@@ -33,16 +95,83 @@ function App() {
   const [approved, setApproved] = useState(false);
   const [transactionReady, setTransactionReady] = useState(false);
   const [transactionHash, setTransactionHash] = useState("");
+  const [transactionConfirmed, setTransactionConfirmed] = useState(false);
   const [transactionStatus, setTransactionStatus] = useState("");
   const [walletError, setWalletError] = useState("");
   const [recipientError, setRecipientError] = useState("");
-
+  const [approvalSnapshot, setApprovalSnapshot] = useState(null);
+  const [transactionSnapshot, setTransactionSnapshot] = useState(null);
+  const transactionInFlight = useRef(false);
   const examples = [
     "Send 0.01 USDC to the test recipient",
     "Send 0.005 USDC to the test recipient",
     "Send 0.01 USDC to my recipient",
   ];
+  useEffect(() => {
+    if (!window.ethereum) {
+      return;
+    }
 
+    function invalidateApproval() {
+      setApprovalRequested(false);
+      setApproved(false);
+      setApprovalSnapshot(null);
+      setTransactionReady(false);setTransactionHash("");
+      setTransactionSnapshot(null);
+      setTransactionConfirmed(false);
+    }
+
+    function handleAccountsChanged(accounts) {
+      invalidateApproval();
+      setUsdcBalance(null);
+
+      if (!accounts || accounts.length === 0) {
+        setWallet(null);
+        setNetwork("");
+        setWalletError("MetaMask wallet disconnected.");
+        return;
+      }
+
+      setWallet(accounts[0]);
+      setNetwork("");
+      setWalletError(
+        "Wallet account changed. Reconnect to refresh wallet details."
+      );
+    }
+
+    function handleChainChanged(chainId) {
+      invalidateApproval();
+      setUsdcBalance(null);
+
+      const newChainId = Number(chainId);
+
+      if (newChainId === ARC_CHAIN_ID) {
+        setNetwork("Arc Mainnet");
+        setWalletError(
+          "Network changed. Reconnect your wallet to refresh its balance."
+        );
+      } else {
+        setNetwork(`Wrong network - Chain ID ${newChainId}`);
+        setWalletError(
+          "Wrong network. Switch MetaMask to Arc Mainnet."
+        );
+      }
+    }
+
+    window.ethereum.on("accountsChanged", handleAccountsChanged);
+    window.ethereum.on("chainChanged", handleChainChanged);
+
+    return () => {
+      window.ethereum.removeListener(
+        "accountsChanged",
+        handleAccountsChanged
+      );
+      window.ethereum.removeListener(
+        "chainChanged",
+        handleChainChanged
+      );
+    };
+  }, []);
   async function readWalletBalance(provider, address) {
     const usdcContract = new ethers.Contract(
       USDC_ADDRESS,
@@ -66,6 +195,14 @@ function App() {
 
     try {
       setWalletError("");
+      setApprovalRequested(false);
+      setApproved(false);
+      setApprovalSnapshot(null);
+      setTransactionReady(false);
+      setTransactionHash("");
+      setTransactionSnapshot(null);
+      setTransactionConfirmed(false);
+      setTransactionStatus("");
 
       const provider = new ethers.BrowserProvider(
         window.ethereum
@@ -114,225 +251,529 @@ function App() {
     }
   }
 
-  function checkRequest() {
-    const text = request.trim();
+ function checkRequest() {
+  const text = request.trim();
 
-    if (!text) {
-      return;
+  if (!text) {
+    return;
+  }
+
+  const policy = evaluatePaymentPolicy(text);
+
+  // Extract wallet-address-like strings from the request.
+  const addresses = text.match(/0x[a-zA-Z0-9]{1,}/g) || [];
+
+  let finalPolicy = policy;
+
+
+  if (addresses.length > 1) {
+    finalPolicy = {
+      ...policy,
+      status: "INVALID REQUEST",
+      message: "Multiple recipient addresses detected. Use only one recipient address.",
+    };
+  } else if (
+    addresses.length === 1 &&
+    !ethers.isAddress(addresses[0])
+  ) {
+    finalPolicy = {
+      ...policy,
+      status: "INVALID REQUEST",
+      message: "The wallet address in your request is invalid.",
+    };
+  } else if (
+    addresses.length === 1 &&
+    addresses[0].toLowerCase() !== recipient.trim().toLowerCase()
+  ) {
+    finalPolicy = {
+      ...policy,
+      status: "INVALID REQUEST",
+      message: "Recipient mismatch. The confirmed wallet address does not match the address in your payment request.",
+    };
+  }
+
+
+
+  setResult({
+    request: text,
+    ...finalPolicy,
+  });
+
+  setApprovalRequested(false);
+  setApproved(false);
+  setApprovalSnapshot(null);
+  setTransactionReady(false);
+  setTransactionHash("");
+  setTransactionSnapshot(null);
+  setTransactionConfirmed(false);
+  setTransactionStatus("");
+  setRecipientError("");
+ }
+
+ function createApprovalSnapshot() {
+  if (!result || !result.request) {
+    return {
+      snapshot: null,
+      error: "Check a payment request before requesting approval.",
+    };
+  }
+
+  if (result.request !== request.trim()) {
+    return {
+      snapshot: null,
+      error: "The payment request has changed. Check it again.",
+    };
+  }
+
+  const policy = evaluatePaymentPolicy(result.request);
+
+  if (
+    !["WITHIN POLICY", "REVIEW REQUIRED"].includes(result.status) ||
+    policy.status !== result.status ||
+    policy.amount !== result.amount ||
+    !Number.isFinite(policy.amount) ||
+    policy.amount <= 0
+  ) {
+    return {
+      snapshot: null,
+      error: "This payment request does not qualify for approval.",
+    };
+  }
+
+  const addresses =
+    result.request.match(/0x[a-zA-Z0-9]{1,}/g) || [];
+
+  if (addresses.length > 1) {
+    return {
+      snapshot: null,
+      error: "Multiple recipient addresses detected.",
+    };
+  }
+
+  if (
+    addresses.length === 1 &&
+    (
+      !ethers.isAddress(addresses[0]) ||
+      addresses[0].toLowerCase() !== recipient.trim().toLowerCase()
+    )
+  ) {
+    return {
+      snapshot: null,
+      error: "The confirmed recipient does not match the payment request.",
+    };
+  }
+
+  if (!ethers.isAddress(recipient.trim())) {
+    return {
+      snapshot: null,
+      error: "Invalid recipient wallet address.",
+    };
+  }
+  if (
+    recipient.trim().toLowerCase() ===
+    ethers.ZeroAddress.toLowerCase()
+  ) {
+    return {
+      snapshot: null,
+      error: "The zero address cannot be used as a payment recipient.",
+    };
+  }
+  if (!wallet) {
+    return {
+      snapshot: null,
+      error: "Connect your wallet before approving a payment.",
+    };
+  }
+
+  if (network !== "Arc Mainnet") {
+    return {
+      snapshot: null,
+      error: "Connect to Arc Mainnet before approving a payment.",
+    };
+  }
+
+  return {
+    snapshot: {
+      request: result.request,
+      amount: policy.amount,
+      recipient: recipient.trim(),
+      wallet: wallet.toLowerCase(),
+      chainId: ARC_CHAIN_ID,
+    },
+    error: "",
+  };
+}
+  function requestApproval() {
+  const validation = createApprovalSnapshot();
+
+  if (!validation.snapshot) {
+    setRecipientError(validation.error);
+    return;
+  }
+
+  setRecipientError("");
+  setApprovalSnapshot(validation.snapshot);
+  setApproved(false);
+  setTransactionReady(false);
+  setApprovalRequested(true);
+}
+  function approveRequest() {
+  const validation = createApprovalSnapshot();
+
+  if (!validation.snapshot) {
+    setRecipientError(validation.error);
+    setApprovalRequested(false);
+    setApproved(false);
+    setApprovalSnapshot(null);
+    return;
+  }
+
+  setRecipientError("");
+  setApprovalSnapshot(validation.snapshot);
+  setApproved(true);
+  setApprovalRequested(false);
+}
+
+async function prepareTransaction() {
+  setRecipientError("");
+  setTransactionStatus("");
+  setTransactionReady(false);
+
+  if (!approved || !approvalSnapshot) {
+    setRecipientError(
+      "Human approval is required before preparing a transaction."
+    );
+    return;
+  }
+
+  const snapshot = approvalSnapshot;
+
+  const policy = result?.request
+    ? evaluatePaymentPolicy(result.request)
+    : null;
+
+  if (
+    !policy ||
+    !["WITHIN POLICY", "REVIEW REQUIRED"].includes(policy.status) ||
+    policy.amount !== snapshot.amount ||
+    result.amount !== snapshot.amount ||
+    result.request !== request.trim() ||
+    snapshot.request !== result.request
+  ) {
+    setRecipientError(
+      "The approved payment request has changed or is no longer valid. Request approval again."
+    );
+    return;
+  }
+
+  if (
+    !ethers.isAddress(recipient.trim()) ||
+    recipient.trim().toLowerCase() !==
+      snapshot.recipient.toLowerCase()
+  ) {
+    setRecipientError(
+      "The recipient does not match the approved recipient."
+    );
+    return;
+  }
+
+  if (
+    !wallet ||
+    wallet.toLowerCase() !== snapshot.wallet
+  ) {
+    setRecipientError(
+      "The connected wallet does not match the approved wallet."
+    );
+    return;
+  }
+
+  if (
+    network !== "Arc Mainnet" ||
+    snapshot.chainId !== ARC_CHAIN_ID
+  ) {
+    setRecipientError(
+      "The approved transaction must use Arc Mainnet."
+    );
+    return;
+  }
+
+  try {
+    setTransactionStatus("Checking payment and estimated gas...");
+
+    const provider = new ethers.BrowserProvider(window.ethereum);
+    const networkInfo = await provider.getNetwork();
+
+    if (Number(networkInfo.chainId) !== snapshot.chainId) {
+      throw new Error("MetaMask is not connected to Arc Mainnet.");
     }
 
-    const amountMatch = text.match(
-      /(\d+(?:\.\d+)?)\s*USDC/i
+    const signer = await provider.getSigner();
+    const sender = await signer.getAddress();
+
+    if (sender.toLowerCase() !== snapshot.wallet) {
+      throw new Error(
+        "The connected wallet does not match the approved wallet."
+      );
+    }
+
+    const amountInUnits = ethers.parseUnits(
+      snapshot.amount.toString(),
+      6
     );
 
-    const amount = amountMatch
-      ? Number(amountMatch[1])
-      : null;
+    const funds = await checkArcTransferFunds(
+      provider,
+      signer,
+      sender,
+      snapshot.recipient,
+      amountInUnits
+    );
 
-    let status = "REVIEW REQUIRED";
-    let message =
-      "The request needs human review before execution.";
-
-    if (amount !== null && amount <= 10) {
-      status = "WITHIN POLICY";
-      message =
-        "The requested amount is within the demo spending limit.";
-    } else if (amount !== null && amount > 50) {
-      status = "POLICY BLOCKED";
-      message =
-        "The requested amount exceeds the demo spending limit.";
-    }
-
-    setResult({
-      request: text,
-      amount,
-      status,
-      message,
-    });
-
-    setApprovalRequested(false);
-    setApproved(false);
-    setTransactionReady(false);
-    setTransactionHash("");
-    setTransactionStatus("");
-    setRecipientError("");
-  }
-
-  function requestApproval() {
-    setApprovalRequested(true);
-  }
-
-  function approveRequest() {
-    setApproved(true);
-  }
-
-  function prepareTransaction() {
-    setRecipientError("");
-    setTransactionStatus("");
-
-    if (!wallet) {
+        if (!funds.sufficient) {
       setRecipientError(
-        "Connect your wallet before preparing a transaction."
+        `Insufficient USDC for payment and estimated gas. Balance: ${funds.balance} USDC. Payment: ${funds.payment} USDC. Estimated gas: ${funds.estimatedFee} USDC.`
       );
+      setTransactionStatus("");
       return;
     }
 
-    if (network !== "Arc Mainnet") {
-      setRecipientError(
-        "Your wallet must be connected to Arc Mainnet."
-      );
-      return;
-    }
-
-    if (!ethers.isAddress(recipient.trim())) {
-      setRecipientError(
-        "Invalid recipient wallet address."
-      );
-      return;
-    }
-
-    if (
-      result?.amount === null ||
-      result?.amount === undefined ||
-      result.amount <= 0
-    ) {
-      setRecipientError(
-        "Enter a valid USDC amount in your request."
-      );
-      return;
-    }
-
-    const balance = Number(usdcBalance);
-
-    if (result.amount > balance) {
-      setRecipientError(
-        `Insufficient USDC balance. Your balance is ${balance.toFixed(
-          6
-        )} USDC.`
-      );
-      return;
-    }
+    setTransactionStatus(
+      `Balance and estimated gas checked. Estimated fee: ${funds.estimatedFee} USDC.`
+    );
 
     setTransactionReady(true);
+  } catch (error) {
+    console.error("Transaction preparation error:", error);
+
+    setTransactionReady(false);
+    setTransactionStatus(
+      "Transaction preparation failed: " +
+      (error.shortMessage || error.message || "Unable to verify balance and gas.")
+    );
+  }
+} 
+async function sendUSDC() {
+  if (transactionInFlight.current) {
+    return;
+  }
+  const snapshot = approvalSnapshot;
+
+  if (!approved || !transactionReady || !snapshot) {
+    setTransactionStatus(
+      "Transaction stopped: valid human approval is required."
+    );
+    return;
   }
 
-  async function sendUSDC() {
-    if (!window.ethereum) {
+   // Clear previous transaction results.
+  setTransactionHash("");
+  setTransactionConfirmed(false);
+  setTransactionSnapshot({ ...snapshot });
+  setTransactionStatus("Verifying wallet and approval...");
+
+  // Consume approval before attempting the transaction.
+ transactionInFlight.current = true;
+
+try {
+  setApproved(false);
+  setApprovalSnapshot(null);
+  setTransactionReady(false);
+
+  if (!window.ethereum) {
+    setTransactionStatus(
+      "MetaMask was not found. Request approval again."
+    );
+    return;
+  }
+  const policy = evaluatePaymentPolicy(snapshot.request);
+
+  if (
+    snapshot.request !== request.trim() ||
+    snapshot.request !== result?.request ||
+    snapshot.amount !== result?.amount ||
+    snapshot.amount !== policy.amount ||
+    !["WITHIN POLICY", "REVIEW REQUIRED"].includes(policy.status) ||
+    !ethers.isAddress(snapshot.recipient) ||
+snapshot.recipient.toLowerCase() ===
+  ethers.ZeroAddress.toLowerCase() ||
+snapshot.recipient.toLowerCase() !== recipient.trim().toLowerCase() ||
+    !wallet ||
+    snapshot.wallet !== wallet.toLowerCase() ||
+    snapshot.chainId !== ARC_CHAIN_ID ||
+    network !== "Arc Mainnet"
+  ) {
+    setTransactionReady(false);
+    setTransactionStatus(
+      "Transaction stopped: approved payment details have changed. Request approval again."
+    );
+    return;
+  }
+
+    setTransactionReady(false);
+    setTransactionStatus("Verifying wallet and approval...");
+
+    const provider = new ethers.BrowserProvider(window.ethereum);
+
+    const networkInfo = await provider.getNetwork();
+
+    if (Number(networkInfo.chainId) !== snapshot.chainId) {
       setTransactionStatus(
-        "MetaMask was not found."
+        "Transaction stopped: switch MetaMask to Arc Mainnet."
       );
       return;
     }
 
-    try {
+    const signer = await provider.getSigner();
+    const sender = await signer.getAddress();
+
+    if (sender.toLowerCase() !== snapshot.wallet) {
       setTransactionStatus(
-        "Waiting for MetaMask confirmation..."
+        "Transaction stopped: MetaMask account does not match the approved wallet."
       );
-
-      const provider = new ethers.BrowserProvider(
-        window.ethereum
-      );
-
-      const networkInfo = await provider.getNetwork();
-
-      if (Number(networkInfo.chainId) !== ARC_CHAIN_ID) {
-        setTransactionStatus(
-          "Transaction stopped: switch MetaMask to Arc Mainnet."
-        );
-        return;
-      }
-
-      const signer = await provider.getSigner();
-
-      const sender = await signer.getAddress();
-
-      if (
-        wallet &&
-        sender.toLowerCase() !== wallet.toLowerCase()
-      ) {
-        setTransactionStatus(
-          "The connected MetaMask account changed. Reconnect the wallet."
-        );
-        return;
-      }
-
-      const usdcContract = new ethers.Contract(
-        USDC_ADDRESS,
-        USDC_ABI,
-        signer
-      );
-
-      const decimals = await usdcContract.decimals();
-
-      const amountInUnits = ethers.parseUnits(
-        result.amount.toString(),
-        decimals
-      );
-
-      const balanceInUnits =
-        await usdcContract.balanceOf(sender);
-
-      if (amountInUnits > balanceInUnits) {
-        setTransactionStatus(
-          "Transaction stopped: insufficient USDC balance."
-        );
-        return;
-      }
-
-      const transaction = await usdcContract.transfer(
-        recipient.trim(),
-        amountInUnits
-      );
-
-      setTransactionHash(transaction.hash);
-
-      setTransactionStatus(
-        "Transaction submitted. Waiting for confirmation..."
-      );
-
-      await transaction.wait();
-
-      const updatedBalance = await readWalletBalance(
-        provider,
-        sender
-      );
-
-      setUsdcBalance(updatedBalance);
-
-      setTransactionStatus(
-        "Transaction confirmed and finalized on Arc."
-      );
-    } catch (error) {
-      console.error("USDC transaction error:", error);
-
-      if (
-        error?.code === "ACTION_REJECTED" ||
-        error?.code === 4001
-      ) {
-        setTransactionStatus(
-          "Transaction cancelled in MetaMask."
-        );
-      } else {
-        setTransactionStatus(
-          "Transaction failed or was rejected."
-        );
-      }
+      return;
     }
-  }
 
-  function selectExample(example) {
-    setRequest(example);
-    setResult(null);
-    setApprovalRequested(false);
-    setApproved(false);
-    setTransactionReady(false);
-    setTransactionHash("");
-    setTransactionStatus("");
-    setRecipientError("");
-  }
+    const usdcContract = new ethers.Contract(
+      USDC_ADDRESS,
+      USDC_ABI,
+      signer
+    );
+const decimals = await usdcContract.decimals();
 
-  const displayedTransactionHash =
-    transactionHash || VERIFIED_TX_HASH;
+if (Number(decimals) !== 6) {
+  throw new Error(
+    "Unexpected USDC decimals. Transaction stopped."
+  );
+}
+
+const amountInUnits = ethers.parseUnits(
+  snapshot.amount.toString(),
+  6
+);
+    const balanceInUnits =
+      await usdcContract.balanceOf(sender);
+
+    if (amountInUnits > balanceInUnits) {
+      setTransactionStatus(
+        "Transaction stopped: insufficient USDC balance."
+      );
+      return;
+    }
+    
+    const finalFunds = await checkArcTransferFunds(
+  provider,
+  signer,
+  sender,
+  snapshot.recipient,
+  amountInUnits
+);
+
+if (!finalFunds.sufficient) {
+  setTransactionStatus(
+    `Transaction stopped: insufficient USDC for payment and estimated gas. Balance: ${finalFunds.balance} USDC. Payment: ${finalFunds.payment} USDC. Estimated gas: ${finalFunds.estimatedFee} USDC.`
+  );
+  return;
+}
+    const finalNetwork = await provider.getNetwork();
+    const finalSender = await signer.getAddress();
+
+    if (
+      Number(finalNetwork.chainId) !== snapshot.chainId ||
+      finalSender.toLowerCase() !== snapshot.wallet
+    ) {
+      setTransactionStatus(
+        "Transaction stopped: wallet account or network changed."
+      );
+      return;
+    }
+
+    setTransactionStatus(
+      "Waiting for MetaMask confirmation..."
+    );
+
+    const transaction = await usdcContract.transfer(
+      snapshot.recipient,
+      amountInUnits
+    );
+
+    setTransactionHash(transaction.hash);
+
+    setTransactionStatus(
+      "Transaction submitted. Waiting for confirmation..."
+    );
+
+    const receipt = await transaction.wait();
+
+if (!receipt || Number(receipt.status) !== 1) {
+  throw new Error(
+    "Transaction was not successfully confirmed."
+  );
+}
+
+setTransactionConfirmed(true);
+
+setTransactionStatus(
+  "Transaction successfully confirmed on Arc."
+);
+
+try {
+  const updatedBalance = await readWalletBalance(
+    provider,
+    sender
+  );
+
+  setUsdcBalance(updatedBalance);
+} catch (balanceError) {
+  console.error("Balance refresh error:", balanceError);
+
+  setTransactionStatus(
+    "Payment confirmed on Arc, but balance refresh failed. Reconnect your wallet to refresh the balance."
+  );
+}
+     setApproved(false);
+     setApprovalSnapshot(null);
+     setTransactionReady(false);
+  } catch (error) {
+    console.error("USDC transaction error:", error);
+
+    if (
+  error?.code === "ACTION_REJECTED" ||
+  error?.code === 4001
+) {
+  setTransactionStatus(
+    "Transaction cancelled in MetaMask. No payment was authorized."
+  );
+} else if (
+  error?.receipt &&
+  Number(error.receipt.status) === 0
+) {
+  setTransactionStatus(
+    "Transaction reverted on Arc. Payment was not successfully finalized."
+  );
+} else {
+  setTransactionStatus(
+    "Transaction failed or confirmation is uncertain. Check ArcScan before attempting another payment."
+  );
+}
+  } finally {
+    transactionInFlight.current = false;
+  }
+}
+
+function selectExample(example) {
+  setRequest(example);
+  setResult(null);
+  setApprovalRequested(false);
+  setApproved(false);
+  setApprovalSnapshot(null);
+  setTransactionReady(false);
+  setTransactionHash("");
+  setTransactionSnapshot(null);
+  setTransactionConfirmed(false);
+  setTransactionStatus("");
+  setRecipientError("");
+}
+
 
   return (
     <div className="app">
@@ -405,6 +846,8 @@ function App() {
               setApproved(false);
               setTransactionReady(false);
               setTransactionHash("");
+              setTransactionSnapshot(null);
+              setTransactionConfirmed(false);
               setTransactionStatus("");
               setRecipientError("");
             }}
@@ -461,10 +904,45 @@ function App() {
                 {result.message}
               </p>
             </div>
+<div className="recipient-section">
+  <label htmlFor="recipient">
+    Confirm Recipient Wallet Address
+  </label>
 
-            {result.status === "WITHIN POLICY" &&
-              !approvalRequested &&
-              !approved && (
+  <input
+    id="recipient"
+    type="text"
+    value={recipient}
+    onChange={(e) => {
+      setRecipient(e.target.value);
+      setRecipientError("");
+      setTransactionStatus("");
+      setApprovalRequested(false);
+      setApproved(false);
+      setApprovalSnapshot(null);
+      setTransactionReady(false);
+    }}
+    placeholder="Enter the full recipient wallet address"
+  />
+
+  {recipient && !ethers.isAddress(recipient.trim()) && (
+    <p className="wallet-error">
+      Invalid recipient wallet address.
+    </p>
+  )}
+{recipientError && (
+  <p className="wallet-error">
+    {recipientError}
+  </p>
+)}
+</div>
+
+            {["WITHIN POLICY", "REVIEW REQUIRED"].includes(result.status) &&
+  result.amount !== null &&
+  result.amount > 0 &&
+  ethers.isAddress(recipient.trim()) &&
+  !approvalRequested &&
+  !approved && (
                 <button
                   className="approve-button"
                   onClick={requestApproval}
@@ -480,20 +958,38 @@ function App() {
                 <p>You are about to approve:</p>
 
                 <strong>
-                  {result.amount} USDC
-                </strong>
+  {approvalSnapshot?.amount} USDC
+</strong>
 
-                <p>
-                  This request has passed the demo spending
-                  policy. Confirm that you want to approve it.
-                </p>
+<p>
+  <strong>Recipient:</strong>{" "}
+  {approvalSnapshot?.recipient}
+</p>
 
+<p>
+  <strong>Network:</strong>{" "}
+  Arc Mainnet
+</p>
+
+<p>
+  <strong>Sending Wallet:</strong>{" "}
+  {approvalSnapshot?.wallet}
+</p>
+
+<p>
+  {result?.status === "REVIEW REQUIRED"
+    ? "This amount requires additional human review. Approve only if you explicitly authorize this payment."
+    : "This amount is within the demo spending threshold. Review the details and approve only if you intend to make this payment."}
+</p>
                 <div className="approval-actions">
                   <button
                     className="cancel-button"
-                    onClick={() =>
-                      setApprovalRequested(false)
-                    }
+                    onClick={() => {
+                      setApprovalRequested(false);
+                      setApproved(false);
+                      setApprovalSnapshot(null);
+                      setTransactionReady(false);
+}}
                   >
                     Cancel
                   </button>
@@ -516,28 +1012,6 @@ function App() {
                   Human approval is complete.
                 </p>
 
-                <div className="recipient-section">
-                  <label htmlFor="recipient">
-                    Recipient Wallet Address
-                  </label>
-
-                  <input
-                    id="recipient"
-                    type="text"
-                    value={recipient}
-                    onChange={(e) => {
-                      setRecipient(e.target.value);
-                      setRecipientError("");
-                      setTransactionReady(false);
-                    }}
-                  />
-
-                  {recipientError && (
-                    <p className="wallet-error">
-                      {recipientError}
-                    </p>
-                  )}
-                </div>
 
                 <button
                   className="approve-button"
@@ -548,7 +1022,7 @@ function App() {
               </div>
             )}
 
-            {transactionReady && (
+            {(transactionReady || transactionStatus || transactionHash) && (
               <div className="transaction-box">
                 <h3>⚡ Arc Transaction</h3>
 
@@ -558,19 +1032,23 @@ function App() {
                   </p>
 
                   <p>
-                    <strong>Amount:</strong>{" "}
-                    {result.amount} USDC
+                   <strong>Amount:</strong>{" "}
+{transactionSnapshot?.amount ?? approvalSnapshot?.amount ?? result?.amount} USDC
                   </p>
 
                   <p>
                     <strong>Recipient:</strong>{" "}
-                    {recipient}
+                    {transactionSnapshot?.recipient ?? approvalSnapshot?.recipient ?? recipient}
                   </p>
+
 
                   <p>
                     <strong>Network:</strong> Arc Mainnet
                   </p>
-
+                  <p>
+                  <strong>Sending Wallet:</strong>{" "}
+                  {transactionSnapshot?.wallet ?? approvalSnapshot?.wallet ?? wallet}
+                  </p>
                   <p>
                     <strong>Status:</strong>{" "}
                     Ready for MetaMask confirmation
@@ -588,10 +1066,11 @@ function App() {
                 </div>
 
                 <button
-                  className="approve-button"
+                 className="approve-button"
                   onClick={sendUSDC}
+                  disabled={!transactionReady}
                 >
-                  Send {result.amount} USDC
+                  Send {transactionSnapshot?.amount ?? approvalSnapshot?.amount ?? result?.amount} USDC
                 </button>
 
                 {transactionStatus && (
@@ -600,7 +1079,7 @@ function App() {
                   </p>
                 )}
 
-                {transactionHash && (
+                {transactionConfirmed && transactionHash && (
                   <div className="transaction-proof">
                     <div className="proof-header">
                       <span className="proof-icon">✓</span>
@@ -706,6 +1185,8 @@ function App() {
             Verify on ArcScan ↗
           </a>
         </section>
+        <Cis8Registration />
+        <Cis8Verification metaMaskAddress={wallet} />
 
         <section className="info-grid">
           <div className="card">
