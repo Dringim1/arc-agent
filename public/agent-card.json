@@ -49,7 +49,7 @@
         "description": "Verified by Concordium badge — on-chain agent identity in a CIS-8004 registry",
         "required": false,
         "params": {
-          "tokenAddress": null,
+          "tokenAddress": "ccd:4221332d34e1694168c2a0c0b3fd0f27/cis-2:JyP9UFDq2txYnZpZaqj5v",
           "owner": {
             "account": "ccd:4221332d34e1694168c2a0c0b3fd0f27:3QVGHPbQbTmR2hxk7vGFLujTPfwPce9SKCqjuXCgXtemmCT1aY"
           },
@@ -61,18 +61,25 @@
           "externalReference": {
             "kind": "Cis8",
             "namespace": "eip155:5042",
-            "identifier": "0x50Cf791F1BA8c7DA3d9F00658F1de486B42e05A1",
+            "keyType": "secp256k1-uncompressed",
+            "publicKey": "04c761ddb1ec675c7b402478f822752875cb30106946feb426cd7ffaea6a6d510f4946efd4b10c6eb7093883f96389f60f9fd39f9f1156a3d67775b094f445f6a9",
             "contractAddress": "ccd:4221332d34e1694168c2a0c0b3fd0f27:12801.0"
           },
           "verify": "Resolve tokenAddress via CIS-8004 agent_of; confirm owner + status=Active + card SHA-256 == metadata_hash.",
           "verification": {
             "service": "Concordium Agent Registry",
-            "verifyUrl": "https://agent-registry-mcp.concordium.com/v1/badge-check/3QVGHPbQbTmR2hxk7vGFLujTPfwPce9SKCqjuXCgXtemmCT1aY",
+            "verifyUrl": "https://agent-registry-mcp.concordium.com/v1/badge-check/JyP9UFDq2txYnZpZaqj5v",
             "mcp": "https://agent-registry-mcp.concordium.com/mcp",
             "docs": "https://docs.concordium.com/en/mainnet/technical-reference/agent-registry/concordium-badge.html"
           }
         }
       }
     ]
-  }
+  },
+  "registrations": [
+    {
+      "agentId": 1555,
+      "agentRegistry": "ccd:4221332d34e1694168c2a0c0b3fd0f27:12802.0"
+    }
+  ]
 }
