@@ -803,7 +803,7 @@ function selectExample(example) {
           </button>
         ) : (
           <div className="wallet-info">
-            <strong>Wallet Connected</strong>
+            
 
             <p>
               {wallet.slice(0, 6)}...
@@ -1149,15 +1149,18 @@ function selectExample(example) {
         <section className="verified-proof">
           <div>
             <span className="proof-label">
-              VERIFIED ON-CHAIN PROOF
+              HISTORICAL ON-CHAIN DEMO PROOF
             </span>
 
-            <h2>Real USDC payment on Arc</h2>
+            <h2>Example USDC payment on Arc</h2>
 
             <p>
-              A live 0.01 USDC payment was successfully
-              transferred and finalized on Arc Mainnet.
+              This historical 0.01 USDC demo transaction was successfully
+              confirmed on Arc Mainnet. It is provided as an example of
+              verifiable on-chain payment proof, not as a transaction from
+              your current session.
             </p>
+            
           </div>
 
           <div className="verified-details">
