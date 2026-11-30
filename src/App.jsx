@@ -955,9 +955,17 @@ function selectExample(example) {
               <div className="approval-box">
                 <h3>👤 Approval Required</h3>
 
-                <p>You are about to approve:</p>
+          <p>You are about to approve:</p>
 
-                <strong>
+<p>
+  <strong>Original payment request:</strong>
+</p>
+
+<blockquote>
+  {approvalSnapshot?.request}
+</blockquote>
+
+<strong>
   {approvalSnapshot?.amount} USDC
 </strong>
 
@@ -1051,7 +1059,11 @@ function selectExample(example) {
                   </p>
                   <p>
                     <strong>Status:</strong>{" "}
-                    Ready for MetaMask confirmation
+                    {transactionConfirmed
+                      ? "Confirmed on Arc Mainnet"
+                      : transactionReady
+                        ? "Ready for MetaMask confirmation"
+                        : "Not completed"}
                   </p>
                 </div>
 
@@ -1098,7 +1110,7 @@ function selectExample(example) {
                       <div>
                         <span>Amount</span>
                         <strong>
-                          {result.amount} USDC
+                          {transactionSnapshot?.amount ?? result?.amount} USDC
                         </strong>
                       </div>
 
