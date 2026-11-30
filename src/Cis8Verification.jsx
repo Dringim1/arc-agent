@@ -164,6 +164,69 @@ useEffect(() => {
       ) {
         throw new Error("MetaMask address does not match registered key.");
       }
+                setStatus("Requesting MetaMask signature...");
+
+      // Generate a fresh, unpredictable challenge.
+      const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
+      const nonce = ethers.hexlify(nonceBytes);
+
+      const challenge = [
+        "Arc Agent Concordium Identity Verification",
+        `Domain: ${window.location.host}`,
+        `Concordium account: ${account}`,
+        `Arc wallet: ${ethers.getAddress(metaMaskAddress)}`,
+        `Namespace: ${EXPECTED_NAMESPACE}`,
+        `Public key: ${PUBLIC_KEY}`,
+        `Nonce: ${nonce}`,
+        `Issued at: ${new Date().toISOString()}`,
+        "Purpose: Prove control of the registered Arc wallet.",
+      ].join("\n");
+
+      const signature = await window.ethereum.request({
+        method: "personal_sign",
+        params: [
+          ethers.hexlify(ethers.toUtf8Bytes(challenge)),
+          metaMaskAddress,
+        ],
+      });
+
+      if (runId !== verificationRun.current) return;
+
+      // Recover the address that signed the challenge.
+      const recoveredAddress = ethers.verifyMessage(
+        challenge,
+        signature
+      );
+
+      if (
+        ethers.getAddress(recoveredAddress) !==
+        ethers.getAddress(metaMaskAddress)
+      ) {
+        throw new Error("MetaMask signature verification failed.");
+      }
+
+      // Ensure the wallet did not change while signing.
+      const currentAccounts = await window.ethereum.request({
+        method: "eth_accounts",
+      });
+
+      if (
+        !currentAccounts.length ||
+        ethers.getAddress(currentAccounts[0]) !==
+        ethers.getAddress(metaMaskAddress)
+      ) {
+        throw new Error("MetaMask account changed during verification.");
+      }
+
+      const currentChainId = await window.ethereum.request({
+        method: "eth_chainId",
+      });
+
+      if (Number(currentChainId) !== 5042) {
+        throw new Error("MetaMask must remain connected to Arc Mainnet.");
+      }
+
+      if (runId !== verificationRun.current) return;
 
       setDetails({
         concordiumAccount: account,
