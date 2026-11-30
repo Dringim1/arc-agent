@@ -967,3 +967,10 @@ input:focus {
     width: 100%;
   }
 }
+
+/* Center historical proof description */
+.verified-proof > div > p {
+  margin-left: auto;
+  margin-right: auto;
+  text-align: center;
+}
