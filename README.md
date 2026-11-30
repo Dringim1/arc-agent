@@ -57,6 +57,18 @@ A live 0.01 USDC payment has been successfully transferred and finalized on Arc 
 * **Transaction:** `0x990040e1...c06b4b49`
 
 The transaction can be verified through ArcScan from the live application.
+## Concordium Integration: Trusted Agent Identity
+
+Arc Agent integrates Concordium's CIS-8 identity infrastructure to establish a verifiable link between an external Arc wallet public key and a Concordium account.
+
+### Implemented Capabilities
+
+- Registered the Arc wallet's external public key using CIS-8 on Concordium Mainnet.
+- Independently verified the registration through the CIS-8 `ownerOfKey` contract entrypoint.
+- Confirmed that the registered key belongs to the intended Concordium account and has Active status.
+- Implemented an application verification flow that checks the registered identity and uses a fresh wallet signature to demonstrate control of the corresponding Arc wallet.
+
+This integration provides verifiable identity binding. It does not, by itself, establish that an AI agent is safe or that every action it performs is authorized.
 
 ## Why Arc
 
